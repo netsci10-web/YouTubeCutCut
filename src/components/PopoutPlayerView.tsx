@@ -11,6 +11,8 @@ interface SyncStateData {
   currentTime: number;
   playerVolume?: number;
   isMuted?: boolean;
+  isRangeEnabled?: boolean;
+  isEndSet?: boolean;
 }
 
 export function PopoutPlayerView() {
@@ -18,6 +20,8 @@ export function PopoutPlayerView() {
   const [startTime, setStartTime] = useState(0);
   const [endTime, setEndTime] = useState(10);
   const [loopActive, setLoopActive] = useState(true);
+  // 메인 창에서 "구간 기능"이 꺼져 있으면 보조창도 반복하지 않아야 함
+  const [rangeEnabled, setRangeEnabled] = useState(true);
   const [playbackSpeed, setPlaybackSpeed] = useState(1.0);
   const [currentTime, setCurrentTime] = useState(0);
   const [isPlaying, setIsPlaying] = useState(false);
@@ -29,6 +33,8 @@ export function PopoutPlayerView() {
   const containerRef = useRef<HTMLDivElement>(null);
   const iframeReadyRef = useRef<boolean>(false);
   const loopIntervalRef = useRef<NodeJS.Timeout | null>(null);
+  const videoIdRef = useRef("");
+  videoIdRef.current = videoId;
 
   // Initialize video settings from query parameters
   useEffect(() => {
@@ -48,6 +54,9 @@ export function PopoutPlayerView() {
   useEffect(() => {
     // 1. Direct message sync from opener tab/frame
     const handleMessage = (e: MessageEvent) => {
+      // 유튜브 iframe이 보내는 문자열/null 메시지나 다른 출처의 메시지는 무시
+      if (e.origin !== window.location.origin) return;
+      if (!e.data || typeof e.data !== "object") return;
       const { action } = e.data;
       if (!action) return;
 
@@ -57,11 +66,12 @@ export function PopoutPlayerView() {
         const state: SyncStateData = e.data;
         
         // Determine whether a completely different video is loaded
-        const isVideoChanging = state.videoId && state.videoId !== videoId;
+        const isVideoChanging = state.videoId && state.videoId !== videoIdRef.current;
 
         setStartTime(state.startTime);
         setEndTime(state.endTime);
         setLoopActive(state.loopActive);
+        setRangeEnabled(state.isRangeEnabled !== false && state.isEndSet !== false);
         setPlaybackSpeed(state.playbackSpeed);
         
         if (isVideoChanging) {
@@ -120,10 +130,11 @@ export function PopoutPlayerView() {
           setConnectionStatus("스토리지 동기화 중 🟢");
 
           if (action === "sync_state") {
-            const isVideoChanging = data.videoId && data.videoId !== videoId;
+            const isVideoChanging = data.videoId && data.videoId !== videoIdRef.current;
             setStartTime(data.startTime);
             setEndTime(data.endTime);
             setLoopActive(data.loopActive);
+            setRangeEnabled(data.isRangeEnabled !== false && data.isEndSet !== false);
             setPlaybackSpeed(data.playbackSpeed);
             
             if (isVideoChanging) {
@@ -150,17 +161,24 @@ export function PopoutPlayerView() {
 
     // Alert initiator opener that the popup has loaded successfully
     if (window.opener) {
-      window.opener.postMessage({ status: "popout_ready" }, "*");
+      window.opener.postMessage({ status: "popout_ready" }, window.location.origin);
     }
+
+    // 창이 실제로 닫힐 때만 메인 창에 알림
+    // (기존에는 이 정리 함수가 영상이 바뀔 때마다 실행되어, 영상 전환만으로 메인 창이 "보조창 닫힘"으로 처리됐음)
+    const notifyClosed = () => {
+      if (window.opener && !window.opener.closed) {
+        window.opener.postMessage({ action: "popout_closed" }, window.location.origin);
+      }
+    };
+    window.addEventListener("pagehide", notifyClosed);
 
     return () => {
       window.removeEventListener("message", handleMessage);
       window.removeEventListener("storage", handleStorageEvent);
-      if (window.opener && !window.opener.closed) {
-        window.opener.postMessage({ action: "popout_closed" }, "*");
-      }
+      window.removeEventListener("pagehide", notifyClosed);
     };
-  }, [videoId]);
+  }, []);
 
   // Load Youtube Iframe API script inside popup context
   useEffect(() => {
@@ -283,11 +301,11 @@ export function PopoutPlayerView() {
                 action: "popout_time_update",
                 currentTime: time,
                 isPlaying: currentIsPlaying
-              }, "*");
+              }, window.location.origin);
             } catch (err) {}
           }
 
-          if (loopActive && time >= endTime) {
+          if (loopActive && rangeEnabled && time >= endTime) {
             playerRef.current.seekTo(startTime, true);
             setCurrentTime(startTime);
           }
@@ -298,7 +316,7 @@ export function PopoutPlayerView() {
     return () => {
       if (loopIntervalRef.current) clearInterval(loopIntervalRef.current);
     };
-  }, [startTime, endTime, loopActive]);
+  }, [startTime, endTime, loopActive, rangeEnabled]);
 
   // Robustly force playback rate sync inside the popout player instance on speed updates
   useEffect(() => {
@@ -406,7 +424,7 @@ export function PopoutPlayerView() {
 
         <div className="flex items-center gap-3">
           <span className="bg-slate-900/80 px-2 py-0.5 rounded border border-white/10 text-[10px]">
-             반복 설정: <strong className="text-indigo-450">{loopActive ? 'ON' : 'OFF'}</strong>
+             반복 설정: <strong className="text-indigo-450">{loopActive && rangeEnabled ? 'ON' : 'OFF'}</strong>
           </span>
           <span className="bg-slate-900/80 px-2 py-0.5 rounded border border-white/10 text-[10px]">
              학습속도: <strong className="text-amber-450">{playbackSpeed.toFixed(2)}x</strong>
