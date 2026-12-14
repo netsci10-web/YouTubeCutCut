@@ -21,7 +21,7 @@ function extractVideoId(urlOrId: string): string {
 }
 
 // 현재 시간에 해당하는 자막의 원본 인덱스 (자막이 1개뿐이면 ±2초 이내일 때만)
-function getHighlightedSubtitleIndex(subs: { start: number; text: string }[], time: number): number {
+function getHighlightedSubtitleIndex(subs: { start: number; text: string; dur?: number }[], time: number): number {
   if (subs.length === 0) return -1;
   if (subs.length === 1) return Math.abs(time - subs[0].start) <= 2 ? 0 : -1;
   for (let i = subs.length - 1; i >= 0; i--) {
@@ -243,9 +243,11 @@ export default function App() {
   };
 
   // --- 자막GOTO (Subtitle Search & Precise Seek) States & Hook ---
-  const [subtitles, setSubtitles] = useState<{ start: number; text: string }[]>([]);
+  const [subtitles, setSubtitles] = useState<{ start: number; text: string; dur?: number }[]>([]);
   const [isLoadingSubtitles, setIsLoadingSubtitles] = useState<boolean>(false);
   const [hasAnalyzedSubtitles, setHasAnalyzedSubtitles] = useState<boolean>(false);
+  // 서버가 자막을 못 찾아 안내 문구(가짜 자막)를 보낸 경우 true → 파형 표시에 쓰지 않음
+  const [subtitlesAreFallback, setSubtitlesAreFallback] = useState<boolean>(false);
   const [subtitleSearch, setSubtitleSearch] = useState<string>("");
   const [autoScrollSubtitles, setAutoScrollSubtitles] = useState<boolean>(true);
   const [subtitlesCardCollapsed, setSubtitlesCardCollapsed] = useState<boolean>(() => {
@@ -256,6 +258,7 @@ export default function App() {
   useEffect(() => {
     setSubtitles([]);
     setHasAnalyzedSubtitles(false);
+    setSubtitlesAreFallback(false);
   }, [activeVideoId]);
 
   // Subtitle auto-scroll sync
@@ -297,6 +300,7 @@ export default function App() {
       const data = await response.json();
       if (data && Array.isArray(data.subtitles)) {
         setSubtitles(data.subtitles);
+        setSubtitlesAreFallback(!!data.isNoSubtitleFallback);
         setHasAnalyzedSubtitles(true);
         showTemporaryNotification(
           data.isNoSubtitleFallback
@@ -313,6 +317,7 @@ export default function App() {
       setSubtitles([
         { start: 0, text: "[안내] 이 동영상은 자동 생성 자막 트랙의 원격 인덱스를 가지고 있지 못합니다." }
       ]);
+      setSubtitlesAreFallback(true);
       setHasAnalyzedSubtitles(true);
       showTemporaryNotification("⚠️ 자막 트랙을 수신하지 못해 기본 가이드라인을 표시합니다.");
     } finally {
@@ -1967,6 +1972,9 @@ export default function App() {
               isStartSet={isStartSet}
               isEndSet={isEndSet}
               isRangeEnabled={isRangeEnabled}
+              subtitles={subtitlesAreFallback ? [] : subtitles}
+              isLoadingSubtitles={isLoadingSubtitles}
+              onRequestSubtitles={handleAnalyzeSubtitles}
             />
 
             {/* Quick Micro Adjusters for Start & End Ranges */}

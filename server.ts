@@ -239,14 +239,14 @@ async function startServer() {
   });
 
   // 빈 자막 제거 + 시작 시간순 정렬 (화면의 "현재 자막" 강조·자동 스크롤이 시간순을 전제로 동작)
-  function normalizeSubtitles(list: { start: number; text: string }[]) {
+  function normalizeSubtitles(list: { start: number; text: string; dur?: number }[]) {
     return list
       .filter((s) => s.text.length > 0)
       .sort((a, b) => a.start - b.start);
   }
 
   // Comprehensive helper function to fetch and normalize subtitles from Supadata or Scraper Fallback
-  async function getYouTubeSubtitles(videoId: string): Promise<{ start: number; text: string }[]> {
+  async function getYouTubeSubtitles(videoId: string): Promise<{ start: number; text: string; dur?: number }[]> {
     // 유료 API 키는 코드에 넣지 않고 .env(SUPADATA_API_KEY)로만 받습니다. 없으면 스크래퍼로 대체합니다.
     const apiKey = process.env.SUPADATA_API_KEY || "";
     
@@ -310,9 +310,22 @@ async function startServer() {
                 text = String(item.content);
               }
 
+              // 문장 길이(초): Supadata는 duration(ms), 일부 형식은 dur/duration(초)
+              let dur: number | undefined;
+              if ("offset" in item && "duration" in item) {
+                dur = parseFloat(item.duration) / 1000;
+              } else if ("dur" in item) {
+                dur = parseFloat(item.dur);
+              } else if ("duration" in item) {
+                dur = parseFloat(item.duration);
+              } else if ("end" in item) {
+                dur = parseFloat(item.end) - start;
+              }
+
               return {
                 start: isNaN(start) ? 0 : start,
-                text: text ? text.trim() : ""
+                text: text ? text.trim() : "",
+                ...(dur !== undefined && isFinite(dur) && dur > 0 ? { dur } : {})
               };
             }));
           }
@@ -350,7 +363,8 @@ async function startServer() {
     if (captions && captions.length > 0) {
       return normalizeSubtitles(captions.map((c: any) => ({
         start: parseFloat(c.start) || 0,
-        text: c.text ? String(c.text).trim() : ""
+        text: c.text ? String(c.text).trim() : "",
+        ...(parseFloat(c.dur) > 0 ? { dur: parseFloat(c.dur) } : {})
       })));
     }
 
@@ -400,7 +414,7 @@ async function startServer() {
     try {
       const subtitles = await getYouTubeSubtitles(videoId);
       if (subtitles && subtitles.length > 0) {
-        return subtitles.map((s: { start: number; text: string }) => `[${s.start.toFixed(1)}s] ${s.text}`).join("\n");
+        return subtitles.map((s: { start: number; text: string; dur?: number }) => `[${s.start.toFixed(1)}s] ${s.text}`).join("\n");
       }
     } catch (err) {
       console.warn("fetchTranscript failed:", err);

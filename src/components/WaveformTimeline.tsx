@@ -1,4 +1,45 @@
-import React, { useRef, useEffect, useState } from "react";
+import React, { useRef, useEffect, useState, useMemo } from "react";
+
+const BAR_COUNT = 160;
+// 문장 길이 정보가 없을 때 한 문장이 이어진다고 보는 최대 시간(초)
+const MAX_ASSUMED_SUBTITLE_SEC = 6;
+
+// 자막 타이밍으로 "말소리 밀도" 막대를 계산합니다.
+// 각 막대(시간 칸)마다 그 칸에서 말한 글자 수/초를 구해 0~1로 정규화합니다.
+// 실제 소리 크기가 아니라, 실제로 말하는 시간대와 말의 빠르기를 나타냅니다.
+function buildSpeechBars(
+  subs: { start: number; text: string; dur?: number }[],
+  duration: number
+): number[] {
+  if (!subs.length || duration <= 0) return [];
+  const bucket = duration / BAR_COUNT;
+  const charsPerBar = new Array(BAR_COUNT).fill(0);
+
+  subs.forEach((sub, i) => {
+    const next = subs[i + 1]?.start;
+    let end = sub.dur !== undefined ? sub.start + sub.dur : sub.start + MAX_ASSUMED_SUBTITLE_SEC;
+    if (next !== undefined && next > sub.start) end = Math.min(end, next);
+    end = Math.min(end, duration);
+    const start = Math.max(0, sub.start);
+    if (end <= start) return;
+
+    const chars = sub.text.replace(/\s+/g, "").length || 1;
+    const charsPerSec = chars / (end - start);
+    const first = Math.floor(start / bucket);
+    const last = Math.min(BAR_COUNT - 1, Math.floor((end - 1e-6) / bucket));
+    for (let b = first; b <= last; b++) {
+      const overlap = Math.min(end, (b + 1) * bucket) - Math.max(start, b * bucket);
+      if (overlap > 0) charsPerBar[b] += charsPerSec * overlap;
+    }
+  });
+
+  // 칸당 글자 수 → 초당 글자 수(밀도), 상위값(95백분위) 기준 정규화로 튀는 값에 덜 민감하게
+  const density = charsPerBar.map((c) => c / bucket);
+  const sorted = density.filter((d) => d > 0).sort((a, b) => a - b);
+  if (!sorted.length) return [];
+  const ref = sorted[Math.floor(sorted.length * 0.95)] || sorted[sorted.length - 1];
+  return density.map((d) => (d > 0 ? Math.min(1, d / ref) : 0));
+}
 
 interface WaveformTimelineProps {
   duration: number;
@@ -12,6 +53,9 @@ interface WaveformTimelineProps {
   isStartSet?: boolean;
   isEndSet?: boolean;
   isRangeEnabled?: boolean;
+  subtitles?: { start: number; text: string; dur?: number }[];
+  isLoadingSubtitles?: boolean;
+  onRequestSubtitles?: () => void;
 }
 
 export function WaveformTimeline({
@@ -26,46 +70,15 @@ export function WaveformTimeline({
   isStartSet = true,
   isEndSet = true,
   isRangeEnabled = true,
+  subtitles = [],
+  isLoadingSubtitles = false,
+  onRequestSubtitles,
 }: WaveformTimelineProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const [dragTarget, setDragTarget] = useState<"start" | "end" | "seek" | null>(null);
-  const [waves, setWaves] = useState<number[]>([]);
-
-  // Generate deterministic wave visual peaks for the loaded Youtube Video ID
-  useEffect(() => {
-    if (!videoId) return;
-    let hash = 0;
-    for (let i = 0; i < videoId.length; i++) {
-      hash = videoId.charCodeAt(i) + ((hash << 5) - hash);
-    }
-
-    const seededRandom = () => {
-      const x = Math.sin(hash++) * 10000;
-      return x - Math.floor(x);
-    };
-
-    const count = 160;
-    const items: number[] = [];
-    let prev = 0.4;
-    for (let i = 0; i < count; i++) {
-      // Create word-like clumps (simulating sentence speech volume)
-      const isWordPattern = Math.sin((i / count) * Math.PI * 12) > -0.2;
-      const noise = seededRandom() * 0.35 + 0.05;
-      const walk = prev + (seededRandom() * 0.25 - 0.125);
-      
-      let val = walk * (isWordPattern ? 1.0 : 0.2) + noise * 0.2;
-      val = Math.max(0.08, Math.min(0.95, val));
-      
-      // Decay boundaries slightly
-      if (i < 5 || i > count - 5) {
-        val = val * 0.3;
-      }
-      
-      prev = val;
-      items.push(val);
-    }
-    setWaves(items);
-  }, [videoId]);
+  // 영상 ID로 만든 난수 "가짜 파형" 대신, 자막 타이밍 기반 말소리 막대 (자막이 없으면 빈 배열 → 단순 타임라인)
+  const waves = useMemo(() => buildSpeechBars(subtitles, duration), [subtitles, duration]);
+  const hasSpeechBars = waves.length > 0;
 
   // Convert client coordinate to seconds
   const getSecondsFromEvent = (e: React.MouseEvent | MouseEvent): number => {
@@ -280,9 +293,13 @@ export function WaveformTimeline({
         )}
 
         {/* Realistic procedural audio waveform bars */}
-        <div className="absolute inset-x-0 inset-y-1.5 flex items-center justify-between px-2 gap-[2px] pointer-events-none">
+        {/* 말소리 막대: 재생선·A/B 핸들과 같은 좌표(전체 폭 %)로 배치해 위치가 정확히 일치 */}
+        <div className="absolute inset-x-0 inset-y-1.5 pointer-events-none">
+          {!hasSpeechBars && (
+            <div className="absolute left-0 right-0 top-1/2 -translate-y-1/2 h-[3px] bg-slate-700/60 rounded-full" />
+          )}
           {waves.map((height, idx) => {
-            const barPct = (idx / waves.length) * 100;
+            const barPct = ((idx + 0.5) / waves.length) * 100; // 막대 중앙의 시간 위치
             const effectiveStartPct = isStartSet ? startPct : 0;
             const effectiveEndPct = isEndSet ? endPct : 100;
             const isInsideSelection = !isRangeEnabled || (barPct >= effectiveStartPct && barPct <= effectiveEndPct);
@@ -295,13 +312,15 @@ export function WaveformTimeline({
               barColor = "bg-slate-500 opacity-50";
             }
 
+            if (height <= 0) return null; // 말하지 않는 구간은 비워 둠
             return (
               <div
                 key={idx}
-                className={`flex-1 rounded-sm transition-all duration-150 ${barColor}`}
+                className={`absolute top-1/2 -translate-y-1/2 rounded-sm transition-colors duration-150 ${barColor}`}
                 style={{
-                  height: `${height * 100}%`,
-                  minHeight: "4px",
+                  left: `calc(${(idx / waves.length) * 100}% + 0.5px)`,
+                  width: `calc(${100 / waves.length}% - 1px)`,
+                  height: `${(0.15 + height * 0.85) * 100}%`,
                 }}
               />
             );
@@ -346,6 +365,23 @@ export function WaveformTimeline({
       {/* Helpful duration coordinates helper footer */}
       <div className="flex justify-between text-[11px] text-slate-500 font-mono mt-1 px-1">
         <span>00:00.0</span>
+        {videoId && (
+          hasSpeechBars ? (
+            <span className="text-[10px] font-sans text-slate-500" title="실제 소리 크기가 아니라, 자막 기준으로 말하는 시간대와 말의 빠르기를 표시합니다.">
+              막대 = 자막 기준 말소리 구간
+            </span>
+          ) : (
+            <button
+              type="button"
+              onClick={(e) => { e.stopPropagation(); onRequestSubtitles?.(); }}
+              disabled={isLoadingSubtitles || !onRequestSubtitles}
+              className="text-[10px] font-sans text-indigo-400 hover:text-indigo-300 disabled:text-slate-600 cursor-pointer"
+              title="자막을 불러오면 말하는 구간이 막대로 표시됩니다."
+            >
+              {isLoadingSubtitles ? "자막 불러오는 중..." : "자막 불러와서 말소리 구간 표시"}
+            </button>
+          )
+        )}
         {isRangeEnabled ? (
           <span className="text-amber-500 font-medium">
             선택 구간 간격: {isStartSet && isEndSet ? formatTime(endTime - startTime) : "미지정"}
