@@ -286,9 +286,20 @@ async function startServer() {
               } else if ("content" in item) {
                 text = String(item.content);
               }
+              let dur;
+              if ("offset" in item && "duration" in item) {
+                dur = parseFloat(item.duration) / 1e3;
+              } else if ("dur" in item) {
+                dur = parseFloat(item.dur);
+              } else if ("duration" in item) {
+                dur = parseFloat(item.duration);
+              } else if ("end" in item) {
+                dur = parseFloat(item.end) - start;
+              }
               return {
                 start: isNaN(start) ? 0 : start,
-                text: text ? text.trim() : ""
+                text: text ? text.trim() : "",
+                ...dur !== void 0 && isFinite(dur) && dur > 0 ? { dur } : {}
               };
             }));
           }
@@ -321,7 +332,8 @@ async function startServer() {
     if (captions && captions.length > 0) {
       return normalizeSubtitles(captions.map((c) => ({
         start: parseFloat(c.start) || 0,
-        text: c.text ? String(c.text).trim() : ""
+        text: c.text ? String(c.text).trim() : "",
+        ...parseFloat(c.dur) > 0 ? { dur: parseFloat(c.dur) } : {}
       })));
     }
     return [];
