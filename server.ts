@@ -144,7 +144,10 @@ async function startServer() {
         return res.status(400).json({ error: "videoId is required" });
       }
 
-      const apiKey = process.env.YOUTUBE_API_KEY || "AIzaSyA3dXC8mF32ItPvd5wUDBt-uUWZvonvY5Q";
+      const apiKey = process.env.YOUTUBE_API_KEY || "";
+      if (!apiKey) {
+        throw new Error("YOUTUBE_API_KEY is not configured");
+      }
       const url = `https://www.googleapis.com/youtube/v3/videos?part=snippet,contentDetails&id=${encodeURIComponent(videoId)}&key=${apiKey}`;
 
       const response = await fetch(url);
@@ -204,7 +207,10 @@ async function startServer() {
         return res.status(400).json({ error: "q is required" });
       }
 
-      const apiKey = process.env.YOUTUBE_API_KEY || "AIzaSyA3dXC8mF32ItPvd5wUDBt-uUWZvonvY5Q";
+      const apiKey = process.env.YOUTUBE_API_KEY || "";
+      if (!apiKey) {
+        return res.status(503).json({ error: "YOUTUBE_API_KEY 환경 변수가 설정되지 않았습니다.", items: [] });
+      }
       const url = `https://www.googleapis.com/youtube/v3/search?part=snippet&type=video&q=${encodeURIComponent(query)}&maxResults=10&key=${apiKey}`;
 
       const response = await fetch(url);
