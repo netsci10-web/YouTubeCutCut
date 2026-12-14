@@ -185,6 +185,22 @@ export default function App() {
   const playerHostRef = useRef<HTMLDivElement | null>(null);
   const lastMainPlayerTimeRef = useRef<number | null>(null);
   const lastHighlightedSubtitleRef = useRef<number>(-1);
+  const lastForcedMuteTimeRef = useRef<number>(0);
+
+  // 듀얼모니터 모드에서 메인 플레이어를 음소거 상태로 유지.
+  // 이미 음소거면 아무것도 하지 않고, 명령은 최대 1초에 한 번만 보냄
+  // (기존에는 초당 20번 넘게 mute()를 보내 플레이어의 소리 아이콘이 계속 깜빡였음)
+  const ensureMainPlayerMuted = () => {
+    const player = playerRef.current;
+    if (!player || !iframeReadyRef.current || typeof player.mute !== "function") return;
+    try {
+      if (typeof player.isMuted === "function" && player.isMuted()) return;
+      const now = Date.now();
+      if (now - lastForcedMuteTimeRef.current < 1000) return;
+      lastForcedMuteTimeRef.current = now;
+      player.mute();
+    } catch (e) {}
+  };
 
   // --- Popout Mode Management for Second Monitor Fullscreen ---
   const popoutWindowRef = useRef<Window | null>(null);
@@ -448,11 +464,7 @@ export default function App() {
           }
           
           // Secure lockdown to make absolutely sure the main video behind does not play sound
-          if (playerRef.current && iframeReadyRef.current) {
-            try {
-              playerRef.current.mute();
-            } catch (err) {}
-          }
+          latestRef.current.ensureMainPlayerMuted?.();
         }
       } else if (action === "popout_closed") {
         setPopoutActive(false);
@@ -717,11 +729,7 @@ export default function App() {
     try {
       // 팝업 전송(듀얼 모니터 송출) 상태일 때는 소리 중첩(하울링)을 막기 위해 메인 비디오를 강제로 음소거 상태로 봉쇄합니다.
       if (popoutActive) {
-        try {
-          if (typeof playerRef.current.mute === "function") {
-            playerRef.current.mute();
-          }
-        } catch (e) {}
+        ensureMainPlayerMuted();
       }
 
       // 볼륨 역방향 실동기화 (유튜브 플레이어 자체 조작 → 앱 상태)
@@ -1651,6 +1659,7 @@ export default function App() {
   // 한 번만 등록된 인터벌·이벤트 리스너가 호출할 최신 함수들
   latestRef.current = {
     playbackTick,
+    ensureMainPlayerMuted,
     handleKeyDownGlobally,
     initYoutubePlayerToDom,
     handlePlayerReady,
