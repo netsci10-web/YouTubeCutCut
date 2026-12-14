@@ -221,8 +221,11 @@ async function startServer() {
       return res.status(500).json({ error: error.message, items: [] });
     }
   });
+  function normalizeSubtitles(list) {
+    return list.filter((s) => s.text.length > 0).sort((a, b) => a.start - b.start);
+  }
   async function getYouTubeSubtitles(videoId) {
-    const apiKey = process.env.SUPADATA_API_KEY || "sd_9964138a6d01328a8dab270b52d9d69d";
+    const apiKey = process.env.SUPADATA_API_KEY || "";
     if (apiKey) {
       try {
         const watchUrl = `https://www.youtube.com/watch?v=${videoId}`;
@@ -257,7 +260,8 @@ async function startServer() {
             }
           }
           if (rawList && rawList.length > 0) {
-            return rawList.map((item) => {
+            return normalizeSubtitles(rawList.map((item) => {
+              if (!item || typeof item !== "object") return { start: 0, text: "" };
               let start = 0;
               if ("start" in item) {
                 start = parseFloat(item.start);
@@ -280,7 +284,7 @@ async function startServer() {
                 start: isNaN(start) ? 0 : start,
                 text: text ? text.trim() : ""
               };
-            });
+            }));
           }
         } else {
           const errText = await response.text();
@@ -309,10 +313,10 @@ async function startServer() {
       }
     }
     if (captions && captions.length > 0) {
-      return captions.map((c) => ({
+      return normalizeSubtitles(captions.map((c) => ({
         start: parseFloat(c.start) || 0,
-        text: c.text ? c.text.trim() : ""
-      }));
+        text: c.text ? String(c.text).trim() : ""
+      })));
     }
     return [];
   }
@@ -478,30 +482,24 @@ All results must be returned in valid JSON matching the requested schema exactly
               };
             });
             cleanSentences.sort((a, b) => a.startTime - b.startTime);
-            for (let i = 0; i < cleanSentences.length; i++) {
-              let current = cleanSentences[i];
-              if (current.startTime >= durSec) {
-                current.startTime = Math.max(0, durSec - 3);
+            const round1 = (n) => Math.round(n * 10) / 10;
+            const sequential = [];
+            for (const seg of cleanSentences) {
+              let start = Math.min(seg.startTime, durSec);
+              let end = Math.min(seg.endTime, durSec);
+              const prev = sequential[sequential.length - 1];
+              if (prev && start < prev.endTime) {
+                start = prev.endTime + 0.1;
               }
-              if (i > 0) {
-                const prevEnd = cleanSentences[i - 1].endTime;
-                if (current.startTime < prevEnd) {
-                  current.startTime = prevEnd + 0.3;
-                }
+              if (end <= start) {
+                end = Math.min(durSec, start + 2.5);
               }
-              if (current.endTime <= current.startTime) {
-                current.endTime = current.startTime + 2.5;
-              }
-              if (current.endTime > durSec) {
-                current.endTime = durSec;
-                if (current.startTime >= current.endTime) {
-                  current.startTime = Math.max(0, current.endTime - 1.5);
-                }
-              }
-              current.startTime = Number(current.startTime.toFixed(1));
-              current.endTime = Number(current.endTime.toFixed(1));
+              start = round1(start);
+              end = round1(end);
+              if (start >= durSec || end - start < 0.5) continue;
+              sequential.push({ text: seg.text, startTime: start, endTime: end });
             }
-            parsed.sentences = cleanSentences.filter((s) => s.startTime < s.endTime);
+            parsed.sentences = sequential;
           }
           if (parsed && Array.isArray(parsed.scenes)) {
             let cleanScenes = parsed.scenes.map((sc) => {
