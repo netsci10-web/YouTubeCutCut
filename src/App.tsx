@@ -21,7 +21,7 @@ function extractVideoId(urlOrId: string): string {
 }
 
 // 현재 시간에 해당하는 자막의 원본 인덱스 (자막이 1개뿐이면 ±2초 이내일 때만)
-function getHighlightedSubtitleIndex(subs: { start: number; text: string }[], time: number): number {
+function getHighlightedSubtitleIndex(subs: { start: number; text: string; dur?: number }[], time: number): number {
   if (subs.length === 0) return -1;
   if (subs.length === 1) return Math.abs(time - subs[0].start) <= 2 ? 0 : -1;
   for (let i = subs.length - 1; i >= 0; i--) {
@@ -29,6 +29,12 @@ function getHighlightedSubtitleIndex(subs: { start: number; text: string }[], ti
   }
   return -1;
 }
+
+// 유튜브 화질 코드 → 표시 이름
+const QUALITY_LABELS: Record<string, string> = {
+  highres: "4K 이상", hd2160: "2160p", hd1440: "1440p", hd1080: "1080p", hd720: "720p",
+  large: "480p", medium: "360p", small: "240p", tiny: "144p", auto: "자동", default: "자동",
+};
 
 // Preset playground clips for instant loading
 const PRESET_VIDEOS = [
@@ -194,6 +200,7 @@ export default function App() {
   const [apiLoadedFraction, setApiLoadedFraction] = useState<number>(0);
   const [apiVideoData, setApiVideoData] = useState<{ title: string; author: string; video_id: string } | null>(null);
   const [apiCaptionsEnabled, setApiCaptionsEnabled] = useState<boolean>(false);
+  const captionsToggleTimeRef = useRef<number>(0);
   const [apiVolume, setApiVolume] = useState<number>(100);
   const [apiIsMuted, setApiIsMuted] = useState<boolean>(false);
 
@@ -210,7 +217,9 @@ export default function App() {
         }
       }
       if (typeof playerRef.current.getPlaybackQuality === "function") {
-        setApiCurrentQuality(playerRef.current.getPlaybackQuality());
+        // 지원 종료된 함수: 의미 있는 값을 줄 때만 사용 (빈 값이나 "unknown"으로 덮어쓰지 않음)
+        const q = playerRef.current.getPlaybackQuality();
+        if (typeof q === "string" && QUALITY_LABELS[q] && q !== "default") setApiCurrentQuality(q);
       }
       if (typeof playerRef.current.getAvailablePlaybackRates === "function") {
         const rates = playerRef.current.getAvailablePlaybackRates();
@@ -234,6 +243,16 @@ export default function App() {
       if (typeof playerRef.current.getVolume === "function") {
         setApiVolume(playerRef.current.getVolume());
       }
+      // 내장 자막의 실제 켜짐 상태를 플레이어에서 읽어 버튼 상태와 맞춤
+      // (플레이어 자체 CC 버튼으로 켜고 끈 경우도 반영. 자막 모듈이 없으면 getOption이 빈 값/예외)
+      if (Date.now() - captionsToggleTimeRef.current > 1500 && typeof playerRef.current.getOption === "function") {
+        try {
+          const track = playerRef.current.getOption("captions", "track");
+          if (track && typeof track === "object") {
+            setApiCaptionsEnabled(!!(track as any).languageCode);
+          }
+        } catch (e) {}
+      }
       if (typeof playerRef.current.isMuted === "function") {
         setApiIsMuted(playerRef.current.isMuted());
       }
@@ -243,9 +262,11 @@ export default function App() {
   };
 
   // --- 자막GOTO (Subtitle Search & Precise Seek) States & Hook ---
-  const [subtitles, setSubtitles] = useState<{ start: number; text: string }[]>([]);
+  const [subtitles, setSubtitles] = useState<{ start: number; text: string; dur?: number }[]>([]);
   const [isLoadingSubtitles, setIsLoadingSubtitles] = useState<boolean>(false);
   const [hasAnalyzedSubtitles, setHasAnalyzedSubtitles] = useState<boolean>(false);
+  // 서버가 자막을 못 찾아 안내 문구(가짜 자막)를 보낸 경우 true → 파형 표시에 쓰지 않음
+  const [subtitlesAreFallback, setSubtitlesAreFallback] = useState<boolean>(false);
   const [subtitleSearch, setSubtitleSearch] = useState<string>("");
   const [autoScrollSubtitles, setAutoScrollSubtitles] = useState<boolean>(true);
   const [subtitlesCardCollapsed, setSubtitlesCardCollapsed] = useState<boolean>(() => {
@@ -256,6 +277,10 @@ export default function App() {
   useEffect(() => {
     setSubtitles([]);
     setHasAnalyzedSubtitles(false);
+    setSubtitlesAreFallback(false);
+    // 새 영상은 내장 자막 꺼진 상태로 시작하고, 화질 표시도 초기화
+    setApiCaptionsEnabled(false);
+    setApiCurrentQuality("");
   }, [activeVideoId]);
 
   // Subtitle auto-scroll sync
@@ -297,6 +322,7 @@ export default function App() {
       const data = await response.json();
       if (data && Array.isArray(data.subtitles)) {
         setSubtitles(data.subtitles);
+        setSubtitlesAreFallback(!!data.isNoSubtitleFallback);
         setHasAnalyzedSubtitles(true);
         showTemporaryNotification(
           data.isNoSubtitleFallback
@@ -313,6 +339,7 @@ export default function App() {
       setSubtitles([
         { start: 0, text: "[안내] 이 동영상은 자동 생성 자막 트랙의 원격 인덱스를 가지고 있지 못합니다." }
       ]);
+      setSubtitlesAreFallback(true);
       setHasAnalyzedSubtitles(true);
       showTemporaryNotification("⚠️ 자막 트랙을 수신하지 못해 기본 가이드라인을 표시합니다.");
     } finally {
@@ -956,6 +983,10 @@ export default function App() {
       events: {
         onReady: (event: any) => latestRef.current.handlePlayerReady?.(event),
         onStateChange: (event: any) => latestRef.current.handlePlayerStateChange?.(event),
+        // getPlaybackQuality 등은 지원 종료됐지만 이 이벤트는 아직 지원되어 현재 화질 표시에 사용
+        onPlaybackQualityChange: (event: any) => {
+          if (typeof event?.data === "string") setApiCurrentQuality(event.data);
+        },
         onError: (event: any) => {
           console.warn("YouTube player integration error code:", event.data);
           setIsPlayerReady(true); // dismiss overlay so fallback messages/controls can be seen
@@ -1899,6 +1930,9 @@ export default function App() {
               isStartSet={isStartSet}
               isEndSet={isEndSet}
               isRangeEnabled={isRangeEnabled}
+              subtitles={subtitlesAreFallback ? [] : subtitles}
+              isLoadingSubtitles={isLoadingSubtitles}
+              onRequestSubtitles={handleAnalyzeSubtitles}
             />
 
             {/* Quick Micro Adjusters for Start & End Ranges */}
@@ -2420,51 +2454,21 @@ export default function App() {
                       </div>
                     </div>
 
-                    {/* 실시간 강제 화질 지시 제어기 */}
+                    {/* 화질(해상도) 안내 — 유튜브가 2019년부터 setPlaybackQuality를 지원하지 않아(호출해도 무시됨) 강제 변경 버튼을 제거 */}
                     <div className="bg-slate-950/60 p-2.5 rounded-xl border border-slate-850/50 space-y-2">
-                      <div className="text-[10px] font-sans font-bold text-slate-300 flex items-center gap-1.5">
-                        <Monitor className="w-3.5 h-3.5 text-amber-400" />
-                        <span>Iframe 화질(해상도) 강제 변경</span>
+                      <div className="flex items-center justify-between">
+                        <span className="text-[10px] font-sans font-bold text-slate-300 flex items-center gap-1.5">
+                          <Monitor className="w-3.5 h-3.5 text-amber-400" />
+                          <span>현재 화질(해상도)</span>
+                        </span>
+                        <span className="text-[9.5px] font-mono font-bold px-1.5 py-0.5 rounded leading-none bg-amber-500/15 text-amber-300">
+                          {QUALITY_LABELS[apiCurrentQuality] || (apiCurrentQuality ? apiCurrentQuality : "확인 중")}
+                        </span>
                       </div>
-                      <div className="grid grid-cols-4 gap-1">
-                        {[
-                          { label: "1080P", value: "hd1080" },
-                          { label: "720P", value: "hd720" },
-                          { label: "480P", value: "large" },
-                          { label: "360P", value: "medium" },
-                          { label: "240P", value: "small" },
-                          { label: "자동", value: "default" }
-                        ].map((q) => {
-                          const isSelected = apiCurrentQuality === q.value;
-                          const isAvailable = apiAvailableQualities.length === 0 || apiAvailableQualities.includes(q.value);
-                          return (
-                            <button
-                              key={q.value}
-                              type="button"
-                              disabled={!isAvailable}
-                              onClick={() => {
-                                if (playerRef.current && iframeReadyRef.current) {
-                                  try {
-                                    playerRef.current.setPlaybackQuality(q.value);
-                                    setApiCurrentQuality(q.value);
-                                    showTemporaryNotification(`📺 화질을 [${q.label}] 등급으로 지시했습니다.`);
-                                  } catch (e) {}
-                                }
-                              }}
-                              className={`text-[9.5px] py-1 rounded-md font-mono font-bold border transition-all cursor-pointer ${
-                                isSelected
-                                  ? "bg-amber-500/15 border-amber-500/80 text-amber-300 shadow-md shadow-amber-950/25"
-                                  : !isAvailable
-                                    ? "bg-slate-950/20 border-slate-900/30 text-slate-700 cursor-not-allowed opacity-50"
-                                    : "bg-slate-950/50 hover:bg-slate-950 border-slate-850 text-slate-400 hover:text-slate-200"
-                              }`}
-                              title={!isAvailable ? "해당 유튜브 환경에서 지원되지 않는 해상도입니다." : `${q.label} 화질 강제 지정`}
-                            >
-                              {q.label}
-                            </button>
-                          );
-                        })}
-                      </div>
+                      <p className="text-[9px] text-slate-500 leading-relaxed">
+                        유튜브 정책상 외부 앱에서 화질을 바꿀 수 없습니다. 영상 오른쪽 아래 <strong className="text-slate-300">⚙ 설정 → 화질</strong>에서 직접 바꿔 주세요.
+                        유튜브는 플레이어 크기에 맞춰 화질을 고르므로, 위의 <strong className="text-slate-300">화면 크기</strong>를 줄이면 화질이 낮아질 수 있습니다.
+                      </p>
                     </div>
 
                     {/* 공식 플레이어 자막 트랙 상태 트래커 */}
@@ -2486,15 +2490,24 @@ export default function App() {
                         onClick={() => {
                           if (!playerRef.current || !iframeReadyRef.current) return;
                           try {
+                            const player = playerRef.current;
                             const nextState = !apiCaptionsEnabled;
+                            captionsToggleTimeRef.current = Date.now();
                             if (nextState) {
-                              // Force load CC module and request Korean subtitles
-                              playerRef.current.loadModule("captions");
-                              playerRef.current.setOption("captions", "track", { languageCode: "ko" });
+                              // 자막 모듈은 비동기로 로드되므로, 바로 한 번 + 잠시 뒤 한 번 더 한국어 트랙 지정
+                              player.loadModule("captions");
+                              const applyKo = () => {
+                                try { player.setOption("captions", "track", { languageCode: "ko" }); } catch (e) {}
+                              };
+                              applyKo();
+                              setTimeout(applyKo, 400);
                               showTemporaryNotification("💬 플레이어 내장 한국어 자막 탑재를 지시했습니다.");
                             } else {
-                              playerRef.current.unloadModule("captions");
-                              showTemporaryNotification("❌ 자막 모듈을 언로드 지시했습니다.");
+                              // unloadModule만으로는 자막이 남는 경우가 많아, 트랙을 빈 값으로 지정해 확실히 끔
+                              try { player.setOption("captions", "track", {}); } catch (e) {}
+                              try { player.unloadModule("captions"); } catch (e) {}
+                              try { player.unloadModule("cc"); } catch (e) {}
+                              showTemporaryNotification("❌ 내장 자막을 껐습니다.");
                             }
                             setApiCaptionsEnabled(nextState);
                           } catch (e) {
