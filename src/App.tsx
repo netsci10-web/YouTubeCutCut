@@ -20,6 +20,16 @@ function extractVideoId(urlOrId: string): string {
   return (match && match[2].length === 11) ? match[2] : trimmed;
 }
 
+// 현재 시간에 해당하는 자막의 원본 인덱스 (자막이 1개뿐이면 ±2초 이내일 때만)
+function getHighlightedSubtitleIndex(subs: { start: number; text: string }[], time: number): number {
+  if (subs.length === 0) return -1;
+  if (subs.length === 1) return Math.abs(time - subs[0].start) <= 2 ? 0 : -1;
+  for (let i = subs.length - 1; i >= 0; i--) {
+    if (time >= subs[i].start) return i;
+  }
+  return -1;
+}
+
 // Preset playground clips for instant loading
 const PRESET_VIDEOS = [
   {
@@ -88,7 +98,7 @@ export default function App() {
   const [hotkeys, setHotkeys] = useState<HotkeyConfig>(() => {
     try {
       const saved = localStorage.getItem("yt_loop_hotkeys");
-      return saved ? JSON.parse(saved) : DEFAULT_HOTKEYS;
+      return saved ? { ...DEFAULT_HOTKEYS, ...JSON.parse(saved) } : DEFAULT_HOTKEYS;
     } catch (e) {
       console.warn("Cleared corrupted hotkeys state, using defaults:", e);
       return DEFAULT_HOTKEYS;
@@ -127,8 +137,8 @@ export default function App() {
 
   const [playbackSpeed, setPlaybackSpeed] = useState(1.0);
   const [playerVolume, setPlayerVolume] = useState<number>(() => {
-    const saved = localStorage.getItem("yt_loop_player_volume");
-    return saved ? parseInt(saved, 10) : 100;
+    const saved = parseInt(localStorage.getItem("yt_loop_player_volume") || "", 10);
+    return Number.isFinite(saved) ? Math.max(0, Math.min(100, saved)) : 100;
   });
   const [isMuted, setIsMuted] = useState<boolean>(() => {
     const saved = localStorage.getItem("yt_loop_player_is_muted");
@@ -163,6 +173,12 @@ export default function App() {
   const loadedFromBookmarkRef = useRef<{ startTime: number; endTime: number; volume?: number } | null>(null);
   const isInitializingRef = useRef<boolean>(false);
   const autoPlayIntentRef = useRef<boolean>(false);
+  // 인터벌·유튜브 이벤트·키보드 리스너처럼 한 번만 등록되는 콜백이 항상 "최신" 상태와 함수를 쓰도록 하는 참조
+  // (기존에는 오래된 클로저 때문에 popoutActive·isSequentialPlayActive·bookmarks 등이 갱신되지 않은 값으로 동작했음)
+  const latestRef = useRef<any>({});
+  const playerHostRef = useRef<HTMLDivElement | null>(null);
+  const lastMainPlayerTimeRef = useRef<number | null>(null);
+  const lastHighlightedSubtitleRef = useRef<number>(-1);
 
   // --- Popout Mode Management for Second Monitor Fullscreen ---
   const popoutWindowRef = useRef<Window | null>(null);
@@ -246,25 +262,26 @@ export default function App() {
   useEffect(() => {
     if (!autoScrollSubtitles || !subtitles.length || !subtitlesContainerRef.current) return;
     
-    // Find highlighted index depending on current playback time of the player
-    const highlightedIdx = subtitles.findIndex((sub, idx) => {
-      return subtitles.length > 1
-        ? currentTime >= sub.start && (idx === subtitles.length - 1 || currentTime < subtitles[idx + 1].start)
-        : Math.abs(currentTime - sub.start) <= 2;
-    });
+    // 현재 재생 위치에 해당하는 자막의 "원본 목록" 인덱스
+    const highlightedIdx = getHighlightedSubtitleIndex(subtitles, currentTime);
 
-    if (highlightedIdx !== -1) {
-      const container = subtitlesContainerRef.current;
-      const elements = container.getElementsByTagName("button");
-      const targetElement = elements[highlightedIdx];
-      if (targetElement) {
-        targetElement.scrollIntoView({
-          behavior: "smooth",
-          block: "nearest",
-        });
+    // 같은 자막이 계속 강조 중이면 다시 스크롤하지 않음 (150ms마다 페이지가 흔들리던 문제)
+    if (highlightedIdx === lastHighlightedSubtitleRef.current) return;
+    lastHighlightedSubtitleRef.current = highlightedIdx;
+    if (highlightedIdx === -1) return;
+
+    // 검색 필터가 걸려 있으면 화면의 버튼 순서와 원본 인덱스가 다르므로 data 속성으로 찾음
+    const container = subtitlesContainerRef.current;
+    const targetElement = container.querySelector<HTMLElement>(`[data-sub-idx="${highlightedIdx}"]`);
+    if (targetElement) {
+      // scrollIntoView는 페이지 전체를 스크롤시키므로, 자막 상자 내부만 스크롤
+      const top = targetElement.getBoundingClientRect().top - container.getBoundingClientRect().top + container.scrollTop;
+      const bottom = top + targetElement.offsetHeight;
+      if (top < container.scrollTop || bottom > container.scrollTop + container.clientHeight) {
+        container.scrollTo({ top: Math.max(0, top - container.clientHeight / 3), behavior: "smooth" });
       }
     }
-  }, [currentTime, autoScrollSubtitles, subtitles]);
+  }, [currentTime, autoScrollSubtitles, subtitles, subtitleSearch]);
 
   const handleAnalyzeSubtitles = async () => {
     if (!activeVideoId) {
@@ -281,7 +298,11 @@ export default function App() {
       if (data && Array.isArray(data.subtitles)) {
         setSubtitles(data.subtitles);
         setHasAnalyzedSubtitles(true);
-        showTemporaryNotification("🔍 자막 추출 및 분석이 정상 완료되었습니다! 🎯");
+        showTemporaryNotification(
+          data.isNoSubtitleFallback
+            ? "❓ 이 영상에서 자막을 가져오지 못해 안내 문구를 표시합니다."
+            : "🔍 자막 추출 및 분석이 정상 완료되었습니다! 🎯"
+        );
       } else {
         setSubtitles([]);
         setHasAnalyzedSubtitles(true);
@@ -413,6 +434,8 @@ export default function App() {
   useEffect(() => {
     const handlePopoutMessage = (e: MessageEvent) => {
       if (!e.data || typeof e.data !== "object") return;
+      // 같은 사이트의 보조창에서 온 메시지만 처리 (유튜브 iframe 등 다른 출처 메시지 무시)
+      if (e.origin !== window.location.origin) return;
       
       const { action } = e.data;
       if (action === "popout_time_update") {
@@ -434,6 +457,7 @@ export default function App() {
         }
       } else if (action === "popout_closed") {
         setPopoutActive(false);
+        lastMainPlayerTimeRef.current = null;
       }
     };
 
@@ -445,7 +469,7 @@ export default function App() {
 
   const syncPopoutWithParent = (action: string, data: any = {}) => {
     if (popoutWindowRef.current && !popoutWindowRef.current.closed) {
-      popoutWindowRef.current.postMessage({ action, ...data }, "*");
+      popoutWindowRef.current.postMessage({ action, ...data }, window.location.origin);
     }
     localStorage.setItem("yt_loop_sync", JSON.stringify({
       action,
@@ -518,13 +542,15 @@ export default function App() {
       startTime,
       endTime,
       loopActive,
+      isRangeEnabled,
+      isEndSet,
       playbackSpeed,
       isPlaying,
       currentTime,
       playerVolume,
       isMuted
     });
-  }, [activeVideoId, startTime, endTime, loopActive, playbackSpeed, isPlaying, playerVolume, isMuted]);
+  }, [activeVideoId, startTime, endTime, loopActive, isRangeEnabled, isEndSet, playbackSpeed, isPlaying, playerVolume, isMuted]);
 
   // Prevent main player from producing overlapping audio when popout is active.
   // It locks the main player to a completely muted state during dual-monitor presentation to let the user scrub on the main screen,
@@ -594,6 +620,16 @@ export default function App() {
     localStorage.setItem("yt_loop_hotkeys", JSON.stringify(hotkeys));
   }, [hotkeys]);
 
+  const getPlayerDuration = (): number => {
+    try {
+      if (playerRef.current && iframeReadyRef.current && typeof playerRef.current.getDuration === "function") {
+        const d = playerRef.current.getDuration();
+        return typeof d === "number" && d > 0 ? d : 0;
+      }
+    } catch (e) {}
+    return 0;
+  };
+
   // Handle YouTube video API meta search secure proxy
   useEffect(() => {
     if (!activeVideoId) return;
@@ -645,12 +681,16 @@ export default function App() {
           }
         }
         
+        // 서버가 API 실패 시 임시값(300초)을 돌려줄 수 있으므로, 플레이어가 이미 실제 길이를 알고 있으면 그 값을 우선 사용
+        const resolvedDuration = getPlayerDuration() || data.duration || 300;
+        data.duration = resolvedDuration;
+
         setVideoMeta({
           videoId: activeVideoId,
           title: data.title || "YouTube Video",
           channelTitle: data.channelTitle || "YouTube Channel",
           thumbnail: data.thumbnail || `https://img.youtube.com/vi/${activeVideoId}/hqdefault.jpg`,
-          duration: data.duration || 300,
+          duration: resolvedDuration,
           loading: false
         });
 
@@ -671,12 +711,13 @@ export default function App() {
         }
       } catch (err: any) {
         console.warn("Could not fetch video meta securely, using client values:", err.message);
+        const playerDuration = getPlayerDuration() || 300;
         setVideoMeta({
           videoId: activeVideoId,
           title: "YouTube Video Resource",
           channelTitle: "Media Node",
           thumbnail: `https://img.youtube.com/vi/${activeVideoId}/hqdefault.jpg`,
-          duration: 300,
+          duration: playerDuration,
           loading: false,
           error: "API Key Metadata fallback"
         });
@@ -690,7 +731,7 @@ export default function App() {
           }
         } else {
           setStartTime(0);
-          setEndTime(300);
+          setEndTime(playerDuration);
           setIsStartSet(false);
           setIsEndSet(false);
         }
@@ -701,56 +742,63 @@ export default function App() {
   }, [activeVideoId]);
 
   // Synchronize dynamic loops with audio playhead
+  // 인터벌은 한 번만 만들고, 매 틱마다 최신 렌더의 playbackTick을 호출합니다 (오래된 상태값 참조 방지).
   useEffect(() => {
-    if (loopIntervalRef.current) {
-      clearInterval(loopIntervalRef.current);
-    }
-
     loopIntervalRef.current = setInterval(() => {
-      if (!playerRef.current || isCooldownActive) return;
+      latestRef.current.playbackTick?.();
+    }, 150);
+    return () => {
+      if (loopIntervalRef.current) clearInterval(loopIntervalRef.current);
+    };
+  }, []);
 
-      try {
-        // 팝업 전송(듀얼 모니터 송출) 상태일 때는 소리 중첩(하울링)을 막기 위해 메인 비디오를 강제로 음소거 상태로 봉쇄합니다.
-        if (popoutActive) {
-          try {
-            if (typeof playerRef.current.mute === "function") {
-              playerRef.current.mute();
-            }
-          } catch (e) {}
-        }
+  const playbackTick = () => {
+    if (!playerRef.current || !iframeReadyRef.current || isCooldownActive) return;
 
-        // 볼륨 역방향 실동기화: 비디오가 정상 재생 중일 때, 사용자가 유튜브 플레이어 자체 화면 조종계로 구동한 볼륨 및 음소거 변경 수치를 완벽히 상호 동기화(연동)시킵니다.
-        // 단, 최근에 사용자가 직접 앱에서 볼륨 조정이나 음소거 전환을 한 경우 일정 시간 동기화를 우회해 레이스 컨디션을 방지합니다.
-        // 추가로, 초기 구성 중(isInitializingRef)이거나 비디오 로드 후 극초반 대기 기간(5초) 동안은 동기화를 우회하여 자동재생 등의 부작용으로 발생한 무조건 전송 muted 상태가 사용자 본래 설정을 덮어쓰지 않도록 원천 봉쇄합니다.
+    try {
+      // 팝업 전송(듀얼 모니터 송출) 상태일 때는 소리 중첩(하울링)을 막기 위해 메인 비디오를 강제로 음소거 상태로 봉쇄합니다.
+      if (popoutActive) {
         try {
-          if (!popoutActive) {
-            const isRecentlyPrepared = isInitializingRef.current || (Date.now() - lastVideoLoadedTimeRef.current < 5000);
-            if (!isRecentlyPrepared && Date.now() - lastVolumeActionTimeRef.current > 2000 && typeof playerRef.current.getPlayerState === "function" && playerRef.current.getPlayerState() === 1) {
-              const ytIsMuted = typeof playerRef.current.isMuted === "function" ? playerRef.current.isMuted() : false;
-              // 음소거 상태 상호 동기화
-              if (ytIsMuted !== isMuted) {
-                setIsMuted(ytIsMuted);
-              }
-              if (!ytIsMuted && typeof playerRef.current.getVolume === "function") {
-                const ytVol = playerRef.current.getVolume();
-                // 브라우저 자동 재생 제재 등으로 일시적 0% 볼륨인 경우를 제외하고 유효한 볼륨 변경을 연동
-                if (typeof ytVol === "number" && ytVol > 0 && ytVol !== playerVolume) {
-                  setPlayerVolume(ytVol);
-                  localStorage.setItem("yt_loop_player_volume", ytVol.toString());
-                }
+          if (typeof playerRef.current.mute === "function") {
+            playerRef.current.mute();
+          }
+        } catch (e) {}
+      }
+
+      // 볼륨 역방향 실동기화 (유튜브 플레이어 자체 조작 → 앱 상태)
+      try {
+        if (!popoutActive) {
+          const isRecentlyPrepared = isInitializingRef.current || (Date.now() - lastVideoLoadedTimeRef.current < 5000);
+          if (!isRecentlyPrepared && Date.now() - lastVolumeActionTimeRef.current > 2000 && typeof playerRef.current.getPlayerState === "function" && playerRef.current.getPlayerState() === 1) {
+            const ytIsMuted = typeof playerRef.current.isMuted === "function" ? playerRef.current.isMuted() : false;
+            if (ytIsMuted !== isMuted) {
+              setIsMuted(ytIsMuted);
+            }
+            if (!ytIsMuted && typeof playerRef.current.getVolume === "function") {
+              const ytVol = playerRef.current.getVolume();
+              if (typeof ytVol === "number" && ytVol > 0 && ytVol !== playerVolume) {
+                setPlayerVolume(ytVol);
+                localStorage.setItem("yt_loop_player_volume", ytVol.toString());
               }
             }
           }
-        } catch (volSyncErr) {}
+        }
+      } catch (volSyncErr) {}
 
-        // Grab precise timestamp directly from Youtube player Iframe API
-        const time = playerRef.current.getCurrentTime();
-        if (typeof time === "number" && !isNaN(time)) {
-          // 메인 화면속 유튜브 전용 플레이타임 조절바 드래그 등을 감지하여 보조 팝업 영상의 재생 위치(Timehead)도 즉각 미러링시킵니다.
-          if (popoutActive && Math.abs(time - currentTime) > 0.5) {
+      const time = playerRef.current.getCurrentTime();
+      if (typeof time === "number" && !isNaN(time)) {
+        if (popoutActive) {
+          // 듀얼모니터 모드: 재생 위치의 기준은 보조창입니다.
+          // 메인 플레이어의 위치가 "직전 틱 대비" 크게 바뀐 경우(사용자가 메인 화면 조절바를 끌었을 때)에만 보조창을 이동시킵니다.
+          // (기존에는 오래된 currentTime 값과 비교해 150ms마다 보조창을 계속 되감는 문제가 있었음)
+          const prevMain = lastMainPlayerTimeRef.current;
+          if (prevMain !== null && Math.abs(time - prevMain) > 0.5) {
             syncPopoutWithParent("seek", { currentTime: time });
+            setCurrentTime(time);
           }
-
+          lastMainPlayerTimeRef.current = time;
+        } else {
+          lastMainPlayerTimeRef.current = null;
           setCurrentTime(time);
 
           // Loop repeat check bounding (only if range function is enabled)
@@ -759,8 +807,8 @@ export default function App() {
               handleRepeatReset();
             } else {
               try {
-                const playerState = typeof playerRef.current.getPlayerState === "function" 
-                  ? playerRef.current.getPlayerState() 
+                const playerState = typeof playerRef.current.getPlayerState === "function"
+                  ? playerRef.current.getPlayerState()
                   : null;
                 if (playerState === 1) { // PLAYING
                   playerRef.current.pauseVideo();
@@ -772,39 +820,21 @@ export default function App() {
             }
           }
         }
-
-        // 메인 플레이어에서의 재생 상태(Play/Pause) 변경을 주기적으로 감지하여 보조 윈도우 영상과 미러링을 완료합니다.
-        if (typeof playerRef.current.getPlayerState === "function") {
-          const ytState = playerRef.current.getPlayerState();
-          const ytIsPlaying = (ytState === 1); // 1 = PLAYING
-          if (ytIsPlaying !== isPlaying) {
-            setIsPlaying(ytIsPlaying);
-            if (popoutActive) {
-              syncPopoutWithParent("sync_state", {
-                videoId: activeVideoId,
-                startTime,
-                endTime,
-                loopActive,
-                playbackSpeed,
-                isPlaying: ytIsPlaying,
-                currentTime: time,
-                playerVolume,
-                isMuted
-              });
-            }
-          }
-        }
-
-        updateIframeApiStates();
-      } catch (err) {
-        // Player state is unavailable/initializing
       }
-    }, 150);
 
-    return () => {
-      if (loopIntervalRef.current) clearInterval(loopIntervalRef.current);
-    };
-  }, [startTime, endTime, loopActive, isRangeEnabled, isCooldownActive, cooldownDelay, countdownIntro, popoutActive, playerVolume, isMuted]);
+      // 메인 플레이어의 재생 상태 변화를 감지 (듀얼모니터 모드에서는 보조창이 재생 상태의 기준이므로 건너뜀)
+      if (!popoutActive && typeof playerRef.current.getPlayerState === "function") {
+        const ytIsPlaying = playerRef.current.getPlayerState() === 1; // 1 = PLAYING
+        if (ytIsPlaying !== isPlaying) {
+          setIsPlaying(ytIsPlaying);
+        }
+      }
+
+      updateIframeApiStates();
+    } catch (err) {
+      // Player state is unavailable/initializing
+    }
+  };
 
   // Web Audio synth chime to guide intervals nicely
   const playCountdownSynthTone = (freq: number, dur: number) => {
@@ -876,7 +906,8 @@ export default function App() {
       // Play introductory warning tick right away
       playCountdownSynthTone(800, 0.08);
 
-      // Recursive tick counter
+      // Recursive tick counter (영상 전환 시 취소할 수 있도록 ref에 보관)
+      if (cooldownTimeoutRef.current) clearInterval(cooldownTimeoutRef.current);
       let ticksLeft = cooldownDelay;
       const interval = setInterval(() => {
         ticksLeft -= 1;
@@ -885,12 +916,18 @@ export default function App() {
           playCountdownSynthTone(800, 0.08);
         } else {
           clearInterval(interval);
+          cooldownTimeoutRef.current = null;
           playCountdownSynthTone(1200, 0.18); // Final bright tone
           setIsCooldownActive(false);
-          playerRef.current.playVideo();
-          setIsPlaying(true);
+          try {
+            if (playerRef.current && iframeReadyRef.current) {
+              playerRef.current.playVideo();
+              setIsPlaying(true);
+            }
+          } catch (e) {}
         }
       }, 1000);
+      cooldownTimeoutRef.current = interval;
 
     } else {
       // Reset instantly
@@ -914,13 +951,20 @@ export default function App() {
     }
 
     setIsPlayerReady(false);
+    iframeReadyRef.current = false;
+    lastMainPlayerTimeRef.current = null;
 
-    // If global variable not present, initialize it
-    if (!(window as any).onYouTubeIframeAPIReady) {
-      (window as any).onYouTubeIframeAPIReady = () => {
-        initYoutubePlayerToDom();
-      };
+    // 이전 영상의 쿨다운 카운트다운이 남아 있으면 취소
+    if (cooldownTimeoutRef.current) {
+      clearInterval(cooldownTimeoutRef.current);
+      cooldownTimeoutRef.current = null;
     }
+    setIsCooldownActive(false);
+
+    // API 스크립트 로드 완료 시 항상 "최신" 초기화 함수를 호출 (처음 등록된 오래된 클로저 사용 방지)
+    (window as any).onYouTubeIframeAPIReady = () => {
+      latestRef.current.initYoutubePlayerToDom?.();
+    };
 
     const scriptLoaded = document.querySelector('script[src="https://www.youtube.com/iframe_api"]');
     if (!scriptLoaded) {
@@ -934,6 +978,7 @@ export default function App() {
 
     return () => {
       // Clean up player before remount
+      iframeReadyRef.current = false;
       if (playerRef.current) {
         try {
           playerRef.current.destroy();
@@ -944,11 +989,29 @@ export default function App() {
   }, [activeVideoId]);
 
   const initYoutubePlayerToDom = () => {
-    if (!(window as any).YT || !activeVideoId) return;
+    if (!(window as any).YT || !(window as any).YT.Player || !activeVideoId || !playerHostRef.current) return;
     isInitializingRef.current = true;
     lastVideoLoadedTimeRef.current = Date.now();
-    
-    playerRef.current = new (window as any).YT.Player("youtube-player-frame", {
+
+    // 이미 플레이어가 있으면 정리 (중복 생성 방지)
+    if (playerRef.current) {
+      try { playerRef.current.destroy(); } catch (e) {}
+      playerRef.current = null;
+    }
+
+    // YT.Player는 대상 요소를 iframe으로 "교체"합니다. React가 관리하는 요소를 직접 넘기면
+    // 영상을 바꿀 때 destroy() 후 대상 요소가 사라져 새 플레이어가 생성되지 않을 수 있으므로,
+    // React가 자식을 관리하지 않는 호스트 div 안에 매번 새 자리표시 div를 만들어 넘깁니다.
+    const host = playerHostRef.current;
+    host.innerHTML = "";
+    const mountEl = document.createElement("div");
+    mountEl.style.width = "100%";
+    mountEl.style.height = "100%";
+    host.appendChild(mountEl);
+
+    playerRef.current = new (window as any).YT.Player(mountEl, {
+      width: "100%",
+      height: "100%",
       videoId: activeVideoId,
       playerVars: {
         autoplay: 1,
@@ -959,7 +1022,18 @@ export default function App() {
         playsinline: 1,
       },
       events: {
-        onReady: (event: any) => {
+        onReady: (event: any) => latestRef.current.handlePlayerReady?.(event),
+        onStateChange: (event: any) => latestRef.current.handlePlayerStateChange?.(event),
+        onError: (event: any) => {
+          console.warn("YouTube player integration error code:", event.data);
+          setIsPlayerReady(true); // dismiss overlay so fallback messages/controls can be seen
+          isInitializingRef.current = false;
+        }
+      }
+    });
+  };
+
+  const handlePlayerReady = (event: any) => {
           iframeReadyRef.current = true;
           setIsPlayerReady(true);
           // Synchronize continuous speed
@@ -1050,8 +1124,9 @@ export default function App() {
             autoPlayIntentRef.current = false;
             isInitializingRef.current = false;
           }, 450);
-        },
-        onStateChange: (event: any) => {
+  };
+
+  const handlePlayerStateChange = (event: any) => {
           // YT.PlayerState.PLAYING = 1, PAUSED = 2
           if (event.data === 1) {
             // Apply volume & mute settings robustly on play events
@@ -1093,14 +1168,6 @@ export default function App() {
           try {
             updateIframeApiStates();
           } catch (e) {}
-        },
-        onError: (event: any) => {
-          console.warn("YouTube player integration error code:", event.data);
-          setIsPlayerReady(true); // dismiss overlay so fallback messages/controls can be seen
-          isInitializingRef.current = false;
-        }
-      }
-    });
   };
 
   // Fast trigger video load
@@ -1132,7 +1199,8 @@ export default function App() {
 
   // Speed handler adjustments
   const changeSpeedFactor = (factor: number) => {
-    const clamped = Math.max(0.25, Math.min(2.0, factor));
+    // 0.1 단위 증감 시 0.9000000001 같은 부동소수 오차가 쌓이지 않도록 반올림
+    const clamped = Math.round(Math.max(0.25, Math.min(2.0, factor)) * 100) / 100;
     setPlaybackSpeed(clamped);
     if (playerRef.current && iframeReadyRef.current) {
       playerRef.current.setPlaybackRate(clamped);
@@ -1206,6 +1274,8 @@ export default function App() {
         startTime,
         endTime,
         loopActive,
+        isRangeEnabled,
+        isEndSet,
         playbackSpeed,
         isPlaying: nextPlayState,
         currentTime: playerRef.current ? playerRef.current.getCurrentTime() : currentTime,
@@ -1221,6 +1291,14 @@ export default function App() {
       playerRef.current.pauseVideo();
       setIsPlaying(false);
     } else {
+      // 반복이 꺼진 상태에서 B 지점에 멈춰 있으면, 그대로 재생 시 즉시 다시 멈추므로 A부터 재생
+      try {
+        const now = playerRef.current.getCurrentTime() || 0;
+        if (isRangeEnabled && isEndSet && now >= endTime - 0.05) {
+          playerRef.current.seekTo(startTime, true);
+          setCurrentTime(startTime);
+        }
+      } catch (e) {}
       try {
         if (typeof playerRef.current.unMute === "function") {
           playerRef.current.unMute();
@@ -1300,70 +1378,86 @@ export default function App() {
   };
 
   // --- Keyboard Hotkeys Global Input Listener ---
+  // 리스너는 한 번만 등록하고 최신 렌더의 핸들러를 호출 (기존에는 popoutActive·isRangeEnabled 등이 의존성에서 빠져 오래된 값 사용)
   useEffect(() => {
-    const handleKeyDownGlobally = (e: KeyboardEvent) => {
+    const listener = (e: KeyboardEvent) => latestRef.current.handleKeyDownGlobally?.(e);
+    window.addEventListener("keydown", listener);
+    return () => window.removeEventListener("keydown", listener);
+  }, []);
+
+  const handleKeyDownGlobally = (e: KeyboardEvent) => {
       // Skip listening inside input text boxes, select tags, or text areas
       const isTyping = e.target instanceof HTMLInputElement || 
                        e.target instanceof HTMLTextAreaElement || 
                        e.target instanceof HTMLSelectElement;
       if (isTyping) return;
+      // 단축키 설정 창이 열려 있거나 Ctrl/Cmd/Alt 조합(브라우저 확대 Ctrl+= 등)이면 무시
+      if (showConfigHotkeys || e.ctrlKey || e.metaKey || e.altKey) return;
 
       const key = e.key;
+      // 영문 단축키는 대소문자(CapsLock·Shift) 구분 없이 동작
+      const isKey = (k?: string) => !!k && (k.length === 1 ? key.toLowerCase() === k.toLowerCase() : key === k);
 
       // Matches custom assignments
-      if (key === hotkeys.playPause) {
+      if (isKey(hotkeys.playPause)) {
         e.preventDefault();
         handleTogglePlay();
-      } else if (key === hotkeys.setStart) {
+      } else if (isKey(hotkeys.setStart)) {
         e.preventDefault();
         const current = playerRef.current ? playerRef.current.getCurrentTime() : currentTime;
-        updateStartTime(Math.max(0, Math.min(current, endTime - 0.2)));
-        showTemporaryNotification(`구간 시작점 (A) 지정 완료: ${formatTimeAsSeconds(current)} 📍`);
-      } else if (key === hotkeys.setEnd) {
+        const newStart = Math.max(0, Math.min(current, endTime - 0.2));
+        updateStartTime(newStart);
+        showTemporaryNotification(`구간 시작점 (A) 지정 완료: ${formatTimeAsSeconds(newStart)} 📍`);
+      } else if (isKey(hotkeys.setEnd)) {
         e.preventDefault();
         const current = playerRef.current ? playerRef.current.getCurrentTime() : currentTime;
-        updateEndTime(Math.max(startTime + 0.2, Math.min(current, videoMeta.duration)));
-        showTemporaryNotification(`구간 끝나는점 (B) 지정 완료: ${formatTimeAsSeconds(current)} 📍`);
-      } else if (key === hotkeys.loopToggle) {
+        const newEnd = Math.max(startTime + 0.2, Math.min(current, videoMeta.duration));
+        updateEndTime(newEnd);
+        showTemporaryNotification(`구간 끝나는점 (B) 지정 완료: ${formatTimeAsSeconds(newEnd)} 📍`);
+      } else if (isKey(hotkeys.loopToggle)) {
         e.preventDefault();
         setLoopActive(!loopActive);
         showTemporaryNotification(`구간 반복 재생: ${!loopActive ? "활성화" : "비활성화"}`);
-      } else if (key === hotkeys.speedDown) {
+      } else if (isKey(hotkeys.speedDown)) {
         e.preventDefault();
         changeSpeedFactor(playbackSpeed - 0.1);
-      } else if (key === hotkeys.speedUp) {
+      } else if (isKey(hotkeys.speedUp)) {
         e.preventDefault();
         changeSpeedFactor(playbackSpeed + 0.1);
-      } else if (key === hotkeys.rewind10) {
+      } else if (isKey(hotkeys.rewind10)) {
         e.preventDefault();
         handleSeekRelative(-10);
-      } else if (key === hotkeys.forward10) {
+      } else if (isKey(hotkeys.forward10)) {
         e.preventDefault();
         handleSeekRelative(10);
-      } else if (key === hotkeys.frameBack) {
+      } else if (isKey(hotkeys.frameBack)) {
         e.preventDefault();
         handleFrameSeek(false);
-      } else if (key === hotkeys.frameForward) {
+      } else if (isKey(hotkeys.frameForward)) {
         e.preventDefault();
         handleFrameSeek(true);
-      } else if (key === hotkeys.captureStart) {
+      } else if (isKey(hotkeys.captureStart)) {
         e.preventDefault();
-        const current = playerRef.current ? playerRef.current.getCurrentTime() : currentTime;
+        const current = Math.max(0, playerRef.current ? playerRef.current.getCurrentTime() : currentTime);
         updateStartTime(current);
+        // 새 A가 기존 B 이후라면 구간이 뒤집히므로 B를 영상 끝으로 되돌리고 "미지정" 상태로 둠
+        if (current >= endTime - 0.2) {
+          setEndTime(videoMeta.duration);
+          setIsEndSet(false);
+        }
         showTemporaryNotification(`원터치 시작캡처 [S] 성공: ${formatTimeAsSeconds(current)} (여기!)`);
-      } else if (key === hotkeys.captureEnd) {
+      } else if (isKey(hotkeys.captureEnd)) {
         e.preventDefault();
-        const current = playerRef.current ? playerRef.current.getCurrentTime() : currentTime;
+        const current = Math.min(playerRef.current ? playerRef.current.getCurrentTime() : currentTime, videoMeta.duration);
+        // B가 A보다 앞서면 구간이 뒤집히므로 지정하지 않음
+        if (current <= startTime + 0.2) {
+          showTemporaryNotification(`⚠️ 종료지점(B)은 시작지점(A) ${formatTimeAsSeconds(startTime)} 이후여야 합니다`);
+          return;
+        }
         updateEndTime(current);
         showTemporaryNotification(`원터치 종료캡처 [E] 성공: ${formatTimeAsSeconds(current)} (여기!)`);
       }
     };
-
-    window.addEventListener("keydown", handleKeyDownGlobally);
-    return () => {
-      window.removeEventListener("keydown", handleKeyDownGlobally);
-    };
-  }, [hotkeys, isPlaying, startTime, endTime, playbackSpeed, loopActive, currentTime, videoMeta.duration]);
 
   // Helper format MM:SS
   const formatTimeAsSeconds = (sec: number) => {
@@ -1443,6 +1537,15 @@ export default function App() {
       }
     }
     
+    const isSameVideo = bm.videoId === activeVideoId;
+    if (!isSameVideo) {
+      // 새 영상은 플레이어 onReady에서 시작 위치·자동재생을 처리함. 사라질 이전 플레이어를 조작하지 않음
+      setCurrentTime(bm.startTime);
+      setIsPlaying(!!autoPlay);
+      showTemporaryNotification(`'${bm.title}' 구간을 원 버튼으로 로드했습니다 ⚡`);
+      return;
+    }
+
     if (playerRef.current && iframeReadyRef.current) {
       playerRef.current.setPlaybackRate(bm.speed);
     }
@@ -1580,6 +1683,15 @@ export default function App() {
       }
     };
     reader.readAsText(file);
+  };
+
+  // 한 번만 등록된 인터벌·이벤트 리스너가 호출할 최신 함수들
+  latestRef.current = {
+    playbackTick,
+    handleKeyDownGlobally,
+    initYoutubePlayerToDom,
+    handlePlayerReady,
+    handlePlayerStateChange,
   };
 
   return (
@@ -1810,7 +1922,7 @@ export default function App() {
                 id="youtube-player-container-ref"
               >
                 {activeVideoId ? (
-                  <div id="youtube-player-frame" className="w-full h-full" />
+                  <div id="youtube-player-frame" ref={playerHostRef} className="w-full h-full [&_iframe]:w-full [&_iframe]:h-full" />
                 ) : (
                   <div className="w-full h-full bg-slate-950 flex flex-col items-center justify-center text-slate-500 p-6 text-center select-none">
                     <div className="relative mb-3">
@@ -2866,17 +2978,19 @@ export default function App() {
                           ref={subtitlesContainerRef}
                           className="max-h-72 overflow-y-auto pr-1 space-y-1.5 scrollbar-thin scrollbar-thumb-slate-800"
                         >
-                          {subtitles
-                            .filter(sub => !subtitleSearch || sub.text.toLowerCase().includes(subtitleSearch.toLowerCase()))
-                            .map((sub, idx) => {
-                              // Calculate if this subtitle is current (or the most matching)
-                              const isHighlighted = subtitles.length > 1
-                                ? currentTime >= sub.start && (idx === subtitles.length - 1 || currentTime < subtitles[idx + 1].start)
-                                : Math.abs(currentTime - sub.start) <= 2;
+                          {(() => {
+                            // 필터 후 인덱스가 아닌 원본 인덱스로 강조 여부를 판단 (검색 시 엉뚱한 줄이 강조되던 문제)
+                            const highlightedIdx = getHighlightedSubtitleIndex(subtitles, currentTime);
+                            return subtitles
+                            .map((sub, idx) => ({ sub, idx }))
+                            .filter(({ sub }) => !subtitleSearch || sub.text.toLowerCase().includes(subtitleSearch.toLowerCase()))
+                            .map(({ sub, idx }) => {
+                              const isHighlighted = idx === highlightedIdx;
 
                               return (
                                 <button
                                   key={idx}
+                                  data-sub-idx={idx}
                                   type="button"
                                   onClick={() => {
                                     setIsRangeEnabled(false);
@@ -2904,7 +3018,8 @@ export default function App() {
                                   <span className="flex-1 leading-relaxed break-keep">{sub.text}</span>
                                 </button>
                               );
-                            })}
+                            });
+                          })()}
 
                           {subtitles.filter(sub => !subtitleSearch || sub.text.toLowerCase().includes(subtitleSearch.toLowerCase())).length === 0 && (
                             <div className="text-center text-[10px] text-slate-600 py-6">

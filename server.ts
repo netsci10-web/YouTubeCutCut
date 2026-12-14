@@ -238,9 +238,17 @@ async function startServer() {
     }
   });
 
+  // 빈 자막 제거 + 시작 시간순 정렬 (화면의 "현재 자막" 강조·자동 스크롤이 시간순을 전제로 동작)
+  function normalizeSubtitles(list: { start: number; text: string }[]) {
+    return list
+      .filter((s) => s.text.length > 0)
+      .sort((a, b) => a.start - b.start);
+  }
+
   // Comprehensive helper function to fetch and normalize subtitles from Supadata or Scraper Fallback
   async function getYouTubeSubtitles(videoId: string): Promise<{ start: number; text: string }[]> {
-    const apiKey = process.env.SUPADATA_API_KEY || "sd_9964138a6d01328a8dab270b52d9d69d";
+    // 유료 API 키는 코드에 넣지 않고 .env(SUPADATA_API_KEY)로만 받습니다. 없으면 스크래퍼로 대체합니다.
+    const apiKey = process.env.SUPADATA_API_KEY || "";
     
     if (apiKey) {
       try {
@@ -280,7 +288,8 @@ async function startServer() {
           }
 
           if (rawList && rawList.length > 0) {
-            return rawList.map((item: any) => {
+            return normalizeSubtitles(rawList.map((item: any) => {
+              if (!item || typeof item !== "object") return { start: 0, text: "" };
               let start = 0;
               if ("start" in item) {
                 start = parseFloat(item.start);
@@ -305,7 +314,7 @@ async function startServer() {
                 start: isNaN(start) ? 0 : start,
                 text: text ? text.trim() : ""
               };
-            });
+            }));
           }
         } else {
           const errText = await response.text();
@@ -339,10 +348,10 @@ async function startServer() {
     }
 
     if (captions && captions.length > 0) {
-      return captions.map((c: any) => ({
+      return normalizeSubtitles(captions.map((c: any) => ({
         start: parseFloat(c.start) || 0,
-        text: c.text ? c.text.trim() : ""
-      }));
+        text: c.text ? String(c.text).trim() : ""
+      })));
     }
 
     return [];
@@ -534,43 +543,29 @@ All results must be returned in valid JSON matching the requested schema exactly
             cleanSentences.sort((a, b) => a.startTime - b.startTime);
 
             // Sequentialize and resolve all overlapping timeline segments
-            for (let i = 0; i < cleanSentences.length; i++) {
-              let current = cleanSentences[i];
+            // (기존 방식은 겹침을 밀어낸 뒤 영상 길이로 자르면서 다시 앞 구간과 겹치는 구간이 남을 수 있었음)
+            const round1 = (n: number) => Math.round(n * 10) / 10;
+            const sequential: { text: string; startTime: number; endTime: number }[] = [];
+            for (const seg of cleanSentences) {
+              let start = Math.min(seg.startTime, durSec);
+              let end = Math.min(seg.endTime, durSec);
 
-              // Fits start offset bounds
-              if (current.startTime >= durSec) {
-                current.startTime = Math.max(0, durSec - 3);
+              const prev = sequential[sequential.length - 1];
+              if (prev && start < prev.endTime) {
+                start = prev.endTime + 0.1; // 앞 구간 바로 뒤로 밀기
+              }
+              if (end <= start) {
+                end = Math.min(durSec, start + 2.5);
               }
 
-              // Prevent overlaps relative to the preceding chunk
-              if (i > 0) {
-                const prevEnd = cleanSentences[i - 1].endTime;
-                if (current.startTime < prevEnd) {
-                  // Push start past the previous end with a minor gap
-                  current.startTime = prevEnd + 0.3;
-                }
-              }
-
-              // Always safeguard minimum segment duration is maintained and within boundaries
-              if (current.endTime <= current.startTime) {
-                current.endTime = current.startTime + 2.5;
-              }
-
-              // Outer clamp to prevent exceeding the actual video length
-              if (current.endTime > durSec) {
-                current.endTime = durSec;
-                if (current.startTime >= current.endTime) {
-                  current.startTime = Math.max(0, current.endTime - 1.5);
-                }
-              }
-
-              // Parse and round to neat single-decimals
-              current.startTime = Number(current.startTime.toFixed(1));
-              current.endTime = Number(current.endTime.toFixed(1));
+              start = round1(start);
+              end = round1(end);
+              // 영상 끝을 넘었거나 너무 짧아진 구간은 버림
+              if (start >= durSec || end - start < 0.5) continue;
+              sequential.push({ text: seg.text, startTime: start, endTime: end });
             }
 
-            // Remove any logical remnants of 0-length loops
-            parsed.sentences = cleanSentences.filter(s => s.startTime < s.endTime);
+            parsed.sentences = sequential;
           }
 
           // 2. Process and sanitize Scenes (chapter markers)

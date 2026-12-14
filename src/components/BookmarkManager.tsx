@@ -126,7 +126,7 @@ export function BookmarkManager({
   const handleExport = () => {
     const dataToExport = {
       bookmarks,
-      folders: [],
+      folders, // 기존에는 빈 배열로 내보내 폴더 정보가 백업에서 빠졌음
       version: "1.0",
       exportDate: Date.now(),
     };
@@ -182,7 +182,8 @@ export function BookmarkManager({
     e.preventDefault();
     setIsDragOver(false);
     const file = e.dataTransfer.files?.[0];
-    if (file && file.type === "application/json") {
+    // Windows 등에서는 .json 파일의 MIME 형식이 비어 있을 수 있어 확장자도 함께 확인
+    if (file && (file.type === "application/json" || file.name.toLowerCase().endsWith(".json"))) {
       readAndImportJson(file);
     } else {
       alert("JSON 구성 파일을 제공해 주세요.");
@@ -524,14 +525,14 @@ export function BookmarkManager({
                             </button>
                             <button
                               onClick={() => {
-                                if (editStartTime > editEndTime) {
-                                  alert("시작 지점이 종료 지점보다 뒤에 있을 수 없습니다!");
+                                if (editStartTime >= editEndTime) {
+                                  alert("시작 지점은 종료 지점보다 앞에 있어야 합니다!");
                                   return;
                                 }
                                 if (onUpdateBookmark && editTitle.trim()) {
                                   onUpdateBookmark(bm.id, {
                                     title: editTitle.trim(),
-                                    notes: "",
+                                    // notes는 편집 화면에 입력란이 없으므로 기존 메모를 그대로 유지 (기존에는 저장 시 메모가 지워졌음)
                                     startTime: Number(editStartTime.toFixed(2)),
                                     endTime: Number(editEndTime.toFixed(2)),
                                     speed: editSpeed,
