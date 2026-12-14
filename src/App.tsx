@@ -3,6 +3,7 @@ import { Bookmark, Folder, HotkeyConfig, VideoMetadata, DEFAULT_HOTKEYS } from "
 import { WaveformTimeline } from "./components/WaveformTimeline";
 import { HotkeySettings } from "./components/HotkeySettings";
 import { BookmarkManager } from "./components/BookmarkManager";
+import { searchYouTube, fetchVideoMeta, postOrGetServerJson } from "./youtubeApi";
 import { 
   Play, Pause, Square, RotateCw, SkipBack, SkipForward, Flame, Keyboard, Info, Check, AlertCircle,
   HelpCircle, Sparkles, Sliders, Volume2, VolumeX, Globe, Music, GraduationCap, Monitor, Search, Loader2,
@@ -331,11 +332,7 @@ export default function App() {
     }
     setIsLoadingSubtitles(true);
     try {
-      const response = await fetch(`/api/youtube-subtitles?videoId=${encodeURIComponent(activeVideoId)}`);
-      if (!response.ok) {
-        throw new Error("HTTP connection failed");
-      }
-      const data = await response.json();
+      const data = await postOrGetServerJson(`/api/youtube-subtitles?videoId=${encodeURIComponent(activeVideoId)}`);
       if (data && Array.isArray(data.subtitles)) {
         setSubtitles(data.subtitles);
         setSubtitlesAreFallback(!!data.isNoSubtitleFallback);
@@ -353,7 +350,7 @@ export default function App() {
     } catch (err) {
       console.error("Failed to load transcripts via server captions:", err);
       setSubtitles([
-        { start: 0, text: "[안내] 이 동영상은 자동 생성 자막 트랙의 원격 인덱스를 가지고 있지 못합니다." }
+        { start: 0, text: `[안내] ${(err as any)?.message || "자막을 가져오지 못했습니다."}` }
       ]);
       setSubtitlesAreFallback(true);
       setHasAnalyzedSubtitles(true);
@@ -378,7 +375,7 @@ export default function App() {
     showTemporaryNotification("AI 스마트 구간 분석을 시작합니다... ✨");
 
     try {
-      const response = await fetch("/api/gemini/analyze-video", {
+      const data = await postOrGetServerJson("/api/gemini/analyze-video", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
@@ -387,12 +384,6 @@ export default function App() {
           duration: videoMeta.duration,
         }),
       });
-
-      if (!response.ok) {
-        throw new Error("서버 통신 실패");
-      }
-
-      const data = await response.json();
       setAiAnalysisCache((prev) => ({
         ...prev,
         [activeVideoId]: data,
@@ -400,7 +391,7 @@ export default function App() {
       showTemporaryNotification("AI 스마트 구간 분석이 완료되었습니다 🚀");
     } catch (e: any) {
       console.error("AI Analysis error:", e);
-      showTemporaryNotification("분석 과정에서 오류가 발생했습니다 ⚠️");
+      showTemporaryNotification(`⚠️ ${e?.message || "분석 과정에서 오류가 발생했습니다"}`);
     } finally {
       setIsAnalyzingVideo(false);
     }
@@ -432,12 +423,8 @@ export default function App() {
     setIsSearching(true);
     setSearchError(null);
     try {
-      const response = await fetch(`/api/youtube-search?q=${encodeURIComponent(query)}`);
-      const data = await response.json();
-      if (!response.ok) {
-        throw new Error(data?.error || "유튜브 검색 API 호출에 실패했습니다.");
-      }
-      setSearchResults(data.items || []);
+      // 서버가 없으면(GitHub Pages) 빌드 시 주입한 키로 직접 호출, 키도 없으면 안내 문구
+      setSearchResults(await searchYouTube(query));
     } catch (err: any) {
       setSearchError(err.message || "유튜브 검색 중 오류가 발생했습니다.");
     } finally {
@@ -648,9 +635,7 @@ export default function App() {
     const fetchMeta = async () => {
       setVideoMeta(prev => ({ ...prev, loading: true, error: "" }));
       try {
-        const res = await fetch(`/api/youtube-meta?videoId=${encodeURIComponent(activeVideoId)}`);
-        if (!res.ok) throw new Error("Metadata API resolution failed");
-        const data = await res.json();
+        const data: any = await fetchVideoMeta(activeVideoId);
         
         // 서버가 API 실패 시 임시값(300초)을 돌려줄 수 있으므로, 플레이어가 이미 실제 길이를 알고 있으면 그 값을 우선 사용
         const resolvedDuration = getPlayerDuration() || data.duration || 300;
@@ -683,10 +668,19 @@ export default function App() {
       } catch (err: any) {
         console.warn("Could not fetch video meta securely, using client values:", err.message);
         const playerDuration = getPlayerDuration() || 300;
+        // 플레이어가 이미 준비됐다면 플레이어가 알려 주는 제목·채널명 사용
+        let playerTitle = "", playerAuthor = "";
+        try {
+          if (playerRef.current && iframeReadyRef.current) {
+            const vd = playerRef.current.getVideoData?.();
+            playerTitle = vd?.title || "";
+            playerAuthor = vd?.author || "";
+          }
+        } catch (e) {}
         setVideoMeta({
           videoId: activeVideoId,
-          title: "YouTube Video Resource",
-          channelTitle: "Media Node",
+          title: playerTitle || "YouTube Video",
+          channelTitle: playerAuthor || "YouTube",
           thumbnail: `https://img.youtube.com/vi/${activeVideoId}/hqdefault.jpg`,
           duration: playerDuration,
           loading: false,
@@ -1015,6 +1009,15 @@ export default function App() {
           if (duration && duration > 0) {
             setVideoMeta(prev => ({ ...prev, duration }));
           }
+          // 영상 정보 조회(API 키 필요)가 실패했으면 플레이어가 알고 있는 제목·채널명으로 채움 (키 불필요)
+          try {
+            const vd = event.target.getVideoData?.();
+            if (vd?.title) {
+              setVideoMeta(prev => prev.error
+                ? { ...prev, title: vd.title, channelTitle: vd.author || prev.channelTitle }
+                : prev);
+            }
+          } catch (e) {}
 
           let localStart = startTime;
           const queryVol = localStorage.getItem("yt_loop_player_volume");

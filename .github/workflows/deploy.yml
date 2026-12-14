@@ -27,6 +27,10 @@ jobs:
 
       - name: Build App 🏗️
         run: npm run build
+        env:
+          # GitHub Pages에는 서버가 없으므로, 브라우저에서 직접 유튜브 검색·영상 정보를 조회할 키를 빌드 시 주입
+          # 저장소 Settings → Secrets and variables → Actions 에 YOUTUBE_API_KEY 등록 필요 (HTTP 리퍼러 제한 권장)
+          VITE_YOUTUBE_API_KEY: ${{ secrets.YOUTUBE_API_KEY }}
 
       - name: Deploy to GitHub Pages 🚀
         uses: JamesIves/github-pages-deploy-action@v4
